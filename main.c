@@ -1,265 +1,552 @@
-/*
- * EVIMIZ - GBA Salon Duzenleme Oyunu (60 FPS Optimize Surum)
- *
- * Ozellikler:
- *  - Mode 4 (240x160 8bpp) + EWRAM cift tampon + DMA3 aktarim
- *  - Tamamen tamsayi / fixed-point matematik (sifir float)
- *  - On-render edilmis arka plan (BG_CACHE) ile ultra hizli kare yenileme
- *  - Ok tuslari (D-Pad) ile dogrudan esyalar ve kopek arasi akilli gecis
- *  - 14 salon esyasi + otonom siyah-beyaz kopek (toz bulutu, kalp, zil sesi)
- *  - Turkce karakter destekli 4x7 piksel font (C, G, I, O, S, U)
- *
- * Harici kutuphane bagimliligi YOKTUR.
- */
-
 #include <stdint.h>
 
-typedef uint8_t  u8;
-typedef uint16_t u16;
-typedef uint32_t u32;
-typedef int8_t   s8;
-typedef int16_t  s16;
-typedef int32_t  s32;
+#define SCREEN_W 240
+#define SCREEN_H 160
 
-/* GBA Donanim Kayitlari */
-#define REG_DISPCNT     (*(volatile u16*)0x04000000)
-#define REG_VCOUNT      (*(volatile u16*)0x04000006)
-#define REG_KEYINPUT    (*(volatile u16*)0x04000130)
+#define REG_DISPCNT  (*(volatile uint16_t *)0x04000000u)
+#define REG_VCOUNT   (*(volatile uint16_t *)0x04000006u)
+#define REG_KEYINPUT (*(volatile uint16_t *)0x04000130u)
+#define BG_PALETTE   ((volatile uint16_t *)0x05000000u)
+#define VRAM_P0      ((volatile uint16_t *)0x06000000u)
+#define VRAM_P1      ((volatile uint16_t *)0x0600A000u)
 
-#define REG_DMA3SAD     (*(volatile u32*)0x040000D4)
-#define REG_DMA3DAD     (*(volatile u32*)0x040000D8)
-#define REG_DMA3CNT     (*(volatile u32*)0x040000DC)
+#define KEY_A      (1u << 0)
+#define KEY_B      (1u << 1)
+#define KEY_SELECT (1u << 2)
+#define KEY_START  (1u << 3)
+#define KEY_RIGHT  (1u << 4)
+#define KEY_LEFT   (1u << 5)
+#define KEY_UP     (1u << 6)
+#define KEY_DOWN   (1u << 7)
+#define KEY_R      (1u << 8)
+#define KEY_L      (1u << 9)
 
-#define REG_SOUNDCNT_L  (*(volatile u16*)0x04000080)
-#define REG_SOUNDCNT_H  (*(volatile u16*)0x04000082)
-#define REG_SOUNDCNT_X  (*(volatile u16*)0x04000084)
-#define REG_SOUND1CNT_L (*(volatile u16*)0x04000060)
-#define REG_SOUND1CNT_H (*(volatile u16*)0x04000062)
-#define REG_SOUND1CNT_X (*(volatile u16*)0x04000064)
-
-#define BG_PALETTE      ((volatile u16*)0x05000000)
-#define VRAM_PAGE0      ((u32*)0x06000000)
-#define VRAM_PAGE1      ((u32*)0x0600A000)
-
-/* EWRAM guvenli bolgesi (0x02020000..0x02033600) - IWRAM tasmasi olmaz */
-#define BG_CACHE        ((u8*)0x02020000)
-#define FB_BUF          ((u8*)0x0202A000)
-
-#define SCREEN_W        240
-#define SCREEN_H        160
-#define SCREEN_BYTES    (SCREEN_W * SCREEN_H)
-
-#define DCNT_MODE4      0x0004
-#define DCNT_BG2        0x0400
-#define DCNT_PAGE       0x0010
-
-#define KEY_A           0x0001
-#define KEY_B           0x0002
-#define KEY_SELECT      0x0004
-#define KEY_START       0x0008
-#define KEY_RIGHT       0x0010
-#define KEY_LEFT        0x0020
-#define KEY_UP          0x0040
-#define KEY_DOWN        0x0080
-#define KEY_R           0x0100
-#define KEY_L           0x0200
-#define KEY_DPAD        (KEY_RIGHT | KEY_LEFT | KEY_UP | KEY_DOWN)
-
-#define DMA_ENABLE      0x80000000u
-#define DMA_32BIT       0x04000000u
-
-#define RGB(r,g,b) ((u16)((((r)>>3)&31) | ((((g)>>3)&31)<<5) | ((((b)>>3)&31)<<10)))
+#define RGB15(r, g, b) ((uint16_t)(((r) & 31u) | (((g) & 31u) << 5) | (((b) & 31u) << 10)))
 
 enum {
-    C_OUTER = 0, C_HUD_BG, C_HUD_ACC, C_WHITE, C_CREAM,
-    C_MINT, C_MINT_D, C_MINT_L, C_WALL, C_WALL_D,
-    C_FLOOR_L, C_FLOOR_M, C_FLOOR_S, C_GLASS, C_GLASS_L,
-    C_BALC, C_BALC_S, C_RAIL, C_SOFA, C_SOFA_L, C_SOFA_D,
-    C_WOOD_D, C_WOOD_M, C_WOOD_L, C_TV, C_CAB, C_CAB_S,
-    C_BERJ, C_BERJ_L, C_BERJ_D, C_PINE_D, C_PINE_L,
-    C_RED, C_YELLOW, C_ORANGE, C_RUG, C_RUG_PAT, C_RUG_BDR,
-    C_DOG_BLK, C_PINK, C_SHADOW, C_DUST_L, C_DUST_M,
-    C_BOOK_B, C_BOOK_G, C_POT, C_LAMP, C_BLACK, C_COUNT
+    C_BG = 0, C_HUD, C_MINT, C_MINT_DK, C_FLOOR1, C_FLOOR2,
+    C_WALL, C_WALL_DK, C_GLASS, C_GLASS_HI, C_SOFA, C_SOFA_DK,
+    C_WOOD, C_WOOD_LT, C_WHITE, C_BLACK, C_RED, C_PINK,
+    C_YELLOW, C_ORANGE, C_GREEN, C_GREEN_LT, C_RUG1, C_RUG2,
+    C_BLUE, C_ARM, C_TEXT_DIM, C_TERRA
 };
 
-static const u16 palette_data[C_COUNT] = {
-    RGB(26, 32, 40),    RGB(20, 30, 44),    RGB(38, 56, 76),
-    RGB(250, 250, 245), RGB(238, 232, 214), RGB(130, 198, 170),
-    RGB(92, 154, 130),  RGB(170, 224, 198), RGB(220, 212, 194),
-    RGB(78, 70, 62),    RGB(216, 184, 140), RGB(202, 168, 124),
-    RGB(174, 142, 102), RGB(136, 200, 236), RGB(196, 232, 248),
-    RGB(202, 200, 194), RGB(166, 164, 158), RGB(56, 64, 72),
-    RGB(112, 130, 146), RGB(146, 164, 180), RGB(78, 94, 110),
-    RGB(108, 70, 44),   RGB(144, 98, 64),   RGB(176, 130, 92),
-    RGB(26, 30, 38),    RGB(240, 240, 236), RGB(192, 196, 192),
-    RGB(214, 156, 60),  RGB(238, 188, 92),  RGB(164, 112, 36),
-    RGB(32, 102, 60),   RGB(66, 152, 88),   RGB(230, 62, 64),
-    RGB(250, 208, 62),  RGB(248, 130, 38),  RGB(230, 216, 192),
-    RGB(186, 104, 84),  RGB(118, 152, 130), RGB(28, 28, 32),
-    RGB(236, 118, 130), RGB(144, 118, 86),  RGB(234, 230, 220),
-    RGB(190, 184, 172), RGB(72, 116, 178),  RGB(82, 154, 102),
-    RGB(188, 100, 66),  RGB(252, 234, 162), RGB(12, 14, 18)
+#define ROOM_X 40
+#define ROOM_Y 16
+#define ROOM_W 160
+#define ROOM_H 128
+
+#define ITEM_COUNT 14
+#define MAX_HEARTS 8
+
+static volatile uint16_t *back_fb = VRAM_P1;
+static uint8_t cur_page = 0;
+static uint32_t rng_state = 0x13579BDFu;
+static uint32_t frame_cnt = 0;
+
+static const uint8_t FONT_5X9[53][9] = {
+    {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00}, /* ' ' */
+    {0x00,0x00,0x0E,0x11,0x11,0x1F,0x11,0x11,0x00}, /* A */
+    {0x00,0x00,0x1E,0x11,0x1E,0x11,0x11,0x1E,0x00}, /* B */
+    {0x00,0x00,0x0E,0x11,0x10,0x10,0x11,0x0E,0x00}, /* C */
+    {0x00,0x00,0x0E,0x11,0x10,0x10,0x11,0x0E,0x04}, /* Ç */
+    {0x00,0x00,0x1C,0x12,0x11,0x11,0x12,0x1C,0x00}, /* D */
+    {0x00,0x00,0x1F,0x10,0x1E,0x10,0x10,0x1F,0x00}, /* E */
+    {0x00,0x00,0x1F,0x10,0x1E,0x10,0x10,0x10,0x00}, /* F */
+    {0x00,0x00,0x0E,0x11,0x10,0x17,0x11,0x0E,0x00}, /* G */
+    {0x0A,0x04,0x0E,0x11,0x10,0x17,0x11,0x0E,0x00}, /* Ğ */
+    {0x00,0x00,0x11,0x11,0x1F,0x11,0x11,0x11,0x00}, /* H */
+    {0x00,0x00,0x0E,0x04,0x04,0x04,0x04,0x0E,0x00}, /* I */
+    {0x04,0x00,0x0E,0x04,0x04,0x04,0x04,0x0E,0x00}, /* İ */
+    {0x00,0x00,0x07,0x02,0x02,0x02,0x12,0x0C,0x00}, /* J */
+    {0x00,0x00,0x11,0x12,0x1C,0x12,0x11,0x11,0x00}, /* K */
+    {0x00,0x00,0x10,0x10,0x10,0x10,0x10,0x1F,0x00}, /* L */
+    {0x00,0x00,0x11,0x1B,0x15,0x11,0x11,0x11,0x00}, /* M */
+    {0x00,0x00,0x11,0x19,0x15,0x13,0x11,0x11,0x00}, /* N */
+    {0x00,0x00,0x0E,0x11,0x11,0x11,0x11,0x0E,0x00}, /* O */
+    {0x0A,0x00,0x0E,0x11,0x11,0x11,0x11,0x0E,0x00}, /* Ö */
+    {0x00,0x00,0x1E,0x11,0x11,0x1E,0x10,0x10,0x00}, /* P */
+    {0x00,0x00,0x1E,0x11,0x1E,0x14,0x12,0x11,0x00}, /* R */
+    {0x00,0x00,0x0F,0x10,0x0E,0x01,0x01,0x1E,0x00}, /* S */
+    {0x00,0x00,0x0F,0x10,0x0E,0x01,0x01,0x1E,0x04}, /* Ş */
+    {0x00,0x00,0x1F,0x04,0x04,0x04,0x04,0x04,0x00}, /* T */
+    {0x00,0x00,0x11,0x11,0x11,0x11,0x11,0x0E,0x00}, /* U */
+    {0x0A,0x00,0x11,0x11,0x11,0x11,0x11,0x0E,0x00}, /* Ü */
+    {0x00,0x00,0x11,0x11,0x11,0x11,0x0A,0x04,0x00}, /* V */
+    {0x00,0x00,0x11,0x11,0x0A,0x04,0x04,0x04,0x00}, /* Y */
+    {0x00,0x00,0x1F,0x02,0x04,0x08,0x10,0x1F,0x00}, /* Z */
+    {0x00,0x00,0x0E,0x11,0x11,0x15,0x12,0x0D,0x00}, /* Q */
+    {0x00,0x00,0x11,0x11,0x11,0x15,0x1B,0x11,0x00}, /* W */
+    {0x00,0x00,0x11,0x0A,0x04,0x0A,0x11,0x11,0x00}, /* X */
+    {0x00,0x00,0x0E,0x13,0x15,0x19,0x11,0x0E,0x00}, /* 0 */
+    {0x00,0x00,0x04,0x0C,0x04,0x04,0x04,0x0E,0x00}, /* 1 */
+    {0x00,0x00,0x0E,0x11,0x02,0x04,0x08,0x1F,0x00}, /* 2 */
+    {0x00,0x00,0x1E,0x01,0x0E,0x01,0x01,0x1E,0x00}, /* 3 */
+    {0x00,0x00,0x02,0x06,0x0A,0x1F,0x02,0x02,0x00}, /* 4 */
+    {0x00,0x00,0x1F,0x10,0x1E,0x01,0x01,0x1E,0x00}, /* 5 */
+    {0x00,0x00,0x0E,0x10,0x1E,0x11,0x11,0x0E,0x00}, /* 6 */
+    {0x00,0x00,0x1F,0x01,0x02,0x04,0x08,0x08,0x00}, /* 7 */
+    {0x00,0x00,0x0E,0x11,0x0E,0x11,0x11,0x0E,0x00}, /* 8 */
+    {0x00,0x00,0x0E,0x11,0x0F,0x01,0x01,0x0E,0x00}, /* 9 */
+    {0x00,0x00,0x00,0x00,0x0E,0x00,0x00,0x00,0x00}, /* - */
+    {0x00,0x00,0x00,0x04,0x00,0x00,0x04,0x00,0x00}, /* : */
+    {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x04,0x00}, /* . */
+    {0x00,0x00,0x04,0x04,0x04,0x04,0x00,0x04,0x00}, /* ! */
+    {0x00,0x00,0x01,0x02,0x04,0x04,0x08,0x10,0x00}, /* / */
+    {0x00,0x00,0x0E,0x08,0x08,0x08,0x08,0x0E,0x00}, /* [ */
+    {0x00,0x00,0x0E,0x02,0x02,0x02,0x02,0x0E,0x00}, /* ] */
+    {0x00,0x00,0x02,0x04,0x08,0x04,0x02,0x00,0x00}, /* < */
+    {0x00,0x00,0x08,0x04,0x02,0x04,0x08,0x00,0x00}, /* > */
+    {0x00,0x00,0x00,0x04,0x0E,0x04,0x00,0x00,0x00}  /* + */
 };
 
-/* Oda Olculeri: 5m x 4m (1 metre = 30 piksel) */
-#define ROOM_X 42
-#define ROOM_Y 20
-#define ROOM_W 150
-#define ROOM_H 120
-#define BALC_X (ROOM_X + ROOM_W + 4)
-#define BALC_Y 40
-#define BALC_W 26
-#define BALC_H 80
+static const uint8_t HEART_BMP[6] = { 0x36, 0x7F, 0x7F, 0x3E, 0x1C, 0x08 };
 
-static inline void dma3_copy32(void* dst, const void* src, u32 bytes) {
-    REG_DMA3SAD = (u32)src;
-    REG_DMA3DAD = (u32)dst;
-    REG_DMA3CNT = (bytes >> 2) | DMA_32BIT | DMA_ENABLE;
+typedef struct {
+    uint8_t id;
+    const char *name;
+    int16_t x, y;
+    uint8_t base_w, base_h;
+    uint8_t rot;
+} Item;
+
+typedef struct {
+    int16_t x, y;
+    int16_t tx, ty;
+    int8_t dir;
+    uint8_t flee_timer;
+    uint8_t happy_timer;
+    uint8_t pause_timer;
+} Dog;
+
+typedef struct {
+    uint8_t active;
+    int16_t x, y;
+    uint8_t life;
+} Heart;
+
+static Item items[ITEM_COUNT];
+static Dog dog;
+static Heart hearts[MAX_HEARTS];
+
+static uint8_t in_title = 1;
+static int16_t cur_x = 88, cur_y = 70;
+static int8_t held_id = -1;
+static int16_t orig_x = 0, orig_y = 0;
+static uint8_t orig_rot = 0;
+static int8_t cycle_idx = 0;
+static uint16_t love_count = 0;
+
+static uint32_t rng_next(void) {
+    uint32_t x = rng_state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    rng_state = x;
+    return x;
 }
 
-static inline void vsync(void) {
-    while (REG_VCOUNT >= 160) {}
-    while (REG_VCOUNT < 160) {}
+static int iabs(int v) { return v < 0 ? -v : v; }
+
+static void init_palette(void) {
+    BG_PALETTE[C_BG]       = RGB15(5, 6, 7);
+    BG_PALETTE[C_HUD]      = RGB15(3, 4, 5);
+    BG_PALETTE[C_MINT]     = RGB15(15, 25, 20);
+    BG_PALETTE[C_MINT_DK]  = RGB15(9, 17, 13);
+    BG_PALETTE[C_FLOOR1]   = RGB15(24, 19, 13);
+    BG_PALETTE[C_FLOOR2]   = RGB15(22, 17, 11);
+    BG_PALETTE[C_WALL]     = RGB15(28, 27, 24);
+    BG_PALETTE[C_WALL_DK]  = RGB15(12, 11, 10);
+    BG_PALETTE[C_GLASS]    = RGB15(14, 24, 30);
+    BG_PALETTE[C_GLASS_HI] = RGB15(24, 30, 31);
+    BG_PALETTE[C_SOFA]     = RGB15(21, 19, 16);
+    BG_PALETTE[C_SOFA_DK]  = RGB15(14, 12, 10);
+    BG_PALETTE[C_WOOD]     = RGB15(16, 9, 4);
+    BG_PALETTE[C_WOOD_LT]  = RGB15(22, 14, 7);
+    BG_PALETTE[C_WHITE]    = RGB15(31, 31, 30);
+    BG_PALETTE[C_BLACK]    = RGB15(3, 3, 4);
+    BG_PALETTE[C_RED]      = RGB15(30, 5, 7);
+    BG_PALETTE[C_PINK]     = RGB15(31, 16, 18);
+    BG_PALETTE[C_YELLOW]   = RGB15(31, 27, 10);
+    BG_PALETTE[C_ORANGE]   = RGB15(31, 16, 4);
+    BG_PALETTE[C_GREEN]    = RGB15(7, 20, 8);
+    BG_PALETTE[C_GREEN_LT] = RGB15(12, 25, 11);
+    BG_PALETTE[C_RUG1]     = RGB15(28, 26, 22);
+    BG_PALETTE[C_RUG2]     = RGB15(14, 21, 18);
+    BG_PALETTE[C_BLUE]     = RGB15(8, 15, 26);
+    BG_PALETTE[C_ARM]      = RGB15(11, 20, 16);
+    BG_PALETTE[C_TEXT_DIM] = RGB15(21, 21, 20);
+    BG_PALETTE[C_TERRA]    = RGB15(22, 11, 6);
 }
 
-static u8* draw_target = 0;
+static inline void put_px(int x, int y, uint8_t c) {
+    if ((unsigned)x >= SCREEN_W || (unsigned)y >= SCREEN_H) return;
+    volatile uint16_t *p = &back_fb[y * 120 + (x >> 1)];
+    uint16_t v = *p;
+    if (x & 1) *p = (uint16_t)((v & 0x00FFu) | ((uint16_t)c << 8));
+    else       *p = (uint16_t)((v & 0xFF00u) | (uint16_t)c);
+}
 
-static inline void put_px(s32 x, s32 y, u8 c) {
-    if ((u32)x < SCREEN_W && (u32)y < SCREEN_H) {
-        draw_target[y * SCREEN_W + x] = c;
+static void fill_rect(int x, int y, int w, int h, uint8_t c) {
+    int x0 = x, y0 = y, x1 = x + w, y1 = y + h;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > SCREEN_W) x1 = SCREEN_W;
+    if (y1 > SCREEN_H) y1 = SCREEN_H;
+    if (x0 >= x1 || y0 >= y1) return;
+    uint16_t pair = (uint16_t)(((uint16_t)c << 8) | c);
+    for (int ry = y0; ry < y1; ry++) {
+        int rx = x0;
+        if (rx & 1) { put_px(rx, ry, c); rx++; }
+        while (rx + 1 < x1) { back_fb[ry * 120 + (rx >> 1)] = pair; rx += 2; }
+        if (rx < x1) put_px(rx, ry, c);
     }
 }
 
-static void hline_fast(s32 x, s32 y, s32 w, u8 c) {
-    if ((u32)y >= SCREEN_H || w <= 0) return;
-    if (x < 0) { w += x; x = 0; }
-    if (x + w > SCREEN_W) w = SCREEN_W - x;
-    if (w <= 0) return;
-
-    u8* p = draw_target + y * SCREEN_W + x;
-    while (w > 0 && ((uintptr_t)p & 3u)) { *p++ = c; w--; }
-    u32 c4 = (u32)c | ((u32)c << 8) | ((u32)c << 16) | ((u32)c << 24);
-    u32* p4 = (u32*)p;
-    while (w >= 4) { *p4++ = c4; w -= 4; }
-    p = (u8*)p4;
-    while (w-- > 0) *p++ = c;
+static void clear_screen(uint8_t c) {
+    uint16_t pair = (uint16_t)(((uint16_t)c << 8) | c);
+    for (int i = 0; i < 120 * SCREEN_H; i++) back_fb[i] = pair;
 }
 
-static void vline_fast(s32 x, s32 y, s32 h, u8 c) {
-    if ((u32)x >= SCREEN_W || h <= 0) return;
-    if (y < 0) { h += y; y = 0; }
-    if (y + h > SCREEN_H) h = SCREEN_H - y;
-    u8* p = draw_target + y * SCREEN_W + x;
-    while (h-- > 0) { *p = c; p += SCREEN_W; }
+static void draw_border(int x, int y, int w, int h, uint8_t c) {
+    fill_rect(x, y, w, 1, c);
+    fill_rect(x, y + h - 1, w, 1, c);
+    fill_rect(x, y, 1, h, c);
+    fill_rect(x + w - 1, y, 1, h, c);
 }
 
-static void fill_rect(s32 x, s32 y, s32 w, s32 h, u8 c) {
-    if (w <= 0 || h <= 0) return;
-    if (x < 0) { w += x; x = 0; }
-    if (y < 0) { h += y; y = 0; }
-    if (x + w > SCREEN_W) w = SCREEN_W - x;
-    if (y + h > SCREEN_H) h = SCREEN_H - y;
-    if (w <= 0 || h <= 0) return;
-
-    u32 c4 = (u32)c | ((u32)c << 8) | ((u32)c << 16) | ((u32)c << 24);
-    u8* row = draw_target + y * SCREEN_W + x;
-    while (h-- > 0) {
-        u8* p = row;
-        s32 rem = w;
-        while (rem > 0 && ((uintptr_t)p & 3u)) { *p++ = c; rem--; }
-        u32* p4 = (u32*)p;
-        while (rem >= 4) { *p4++ = c4; rem -= 4; }
-        p = (u8*)p4;
-        while (rem-- > 0) *p++ = c;
-        row += SCREEN_W;
+static void vsync_and_flip(void) {
+    while (REG_VCOUNT >= 160u) { }
+    while (REG_VCOUNT < 160u) { }
+    cur_page ^= 1u;
+    if (cur_page == 0) {
+        REG_DISPCNT = 0x0404u;
+        back_fb = VRAM_P1;
+    } else {
+        REG_DISPCNT = 0x0414u;
+        back_fb = VRAM_P0;
     }
 }
 
-static void rect_outline(s32 x, s32 y, s32 w, s32 h, u8 c) {
-    if (w <= 0 || h <= 0) return;
-    hline_fast(x, y, w, c);
-    hline_fast(x, y + h - 1, w, c);
-    vline_fast(x, y, h, c);
-    vline_fast(x + w - 1, y, h, c);
+static int next_glyph(const char **p) {
+    uint8_t b0 = (uint8_t)(*(*p));
+    if (b0 == 0) return -1;
+    (*p)++;
+    if ((b0 == 0xC3u || b0 == 0xC4u || b0 == 0xC5u) && (*(*p) != 0)) {
+        uint8_t b1 = (uint8_t)(*(*p)++);
+        if (b0 == 0xC3u && (b1 == 0x87u || b1 == 0xA7u)) return 4;  /* Ç ç */
+        if (b0 == 0xC4u && (b1 == 0x9Eu || b1 == 0x9Fu)) return 9;  /* Ğ ğ */
+        if (b0 == 0xC4u && b1 == 0xB0u) return 12;                  /* İ */
+        if (b0 == 0xC4u && b1 == 0xB1u) return 11;                  /* ı */
+        if (b0 == 0xC3u && (b1 == 0x96u || b1 == 0xB6u)) return 19; /* Ö ö */
+        if (b0 == 0xC5u && (b1 == 0x9Eu || b1 == 0x9Fu)) return 23; /* Ş ş */
+        if (b0 == 0xC3u && (b1 == 0x9Cu || b1 == 0xBCu)) return 26; /* Ü ü */
+        return 0;
+    }
+    switch (b0) {
+        case 'A': case 'a': return 1;
+        case 'B': case 'b': return 2;
+        case 'C': case 'c': return 3;
+        case 'D': case 'd': return 5;
+        case 'E': case 'e': return 6;
+        case 'F': case 'f': return 7;
+        case 'G': case 'g': return 8;
+        case 'H': case 'h': return 10;
+        case 'I':           return 11;
+        case 'i':           return 12;
+        case 'J': case 'j': return 13;
+        case 'K': case 'k': return 14;
+        case 'L': case 'l': return 15;
+        case 'M': case 'm': return 16;
+        case 'N': case 'n': return 17;
+        case 'O': case 'o': return 18;
+        case 'P': case 'p': return 20;
+        case 'R': case 'r': return 21;
+        case 'S': case 's': return 22;
+        case 'T': case 't': return 24;
+        case 'U': case 'u': return 25;
+        case 'V': case 'v': return 27;
+        case 'Y': case 'y': return 28;
+        case 'Z': case 'z': return 29;
+        case 'Q': case 'q': return 30;
+        case 'W': case 'w': return 31;
+        case 'X': case 'x': return 32;
+        case '-': return 43; case ':': return 44; case '.': return 45;
+        case '!': return 46; case '/': return 47; case '[': return 48;
+        case ']': return 49; case '<': return 50; case '>': return 51;
+        case '+': return 52;
+        default:
+            if (b0 >= '0' && b0 <= '9') return 33 + (b0 - '0');
+            return 0;
+    }
 }
 
-static void fill_disc_small(s32 cx, s32 cy, s32 r, u8 c) {
-    s32 dy, r2 = r * r;
-    for (dy = -r; dy <= r; dy++) {
-        s32 dx, max_dx = 0;
-        for (dx = r; dx >= 0; dx--) {
-            if (dx * dx + dy * dy <= r2) { max_dx = dx; break; }
+static int text_width(const char *s, int scale) {
+    int count = 0;
+    const char *p = s;
+    while (next_glyph(&p) >= 0) count++;
+    if (count == 0) return 0;
+    return count * 6 * scale - scale;
+}
+
+static void draw_text(int x, int y, const char *s, uint8_t c, int scale) {
+    const char *p = s;
+    int cx = x;
+    int g;
+    while ((g = next_glyph(&p)) >= 0) {
+        const uint8_t *rows = FONT_5X9[g];
+        for (int r = 0; r < 9; r++) {
+            uint8_t bits = rows[r];
+            for (int col = 0; col < 5; col++) {
+                if (bits & (1u << (4 - col))) {
+                    if (scale == 1) put_px(cx + col, y + r, c);
+                    else fill_rect(cx + col * scale, y + r * scale, scale, scale, c);
+                }
+            }
         }
-        hline_fast(cx - max_dx, cy + dy, max_dx * 2 + 1, c);
+        cx += 6 * scale;
     }
 }
 
-/* Keskin 4x7 Turkce Karakter Destekli Piksel Font */
-static const u8 font4x7[][7] = {
-    {0x0,0x6,0x9,0x9,0x9,0x6,0x0}, /* 0 */ {0x0,0x2,0x6,0x2,0x2,0x7,0x0}, /* 1 */
-    {0x0,0x6,0x9,0x2,0x4,0xF,0x0}, /* 2 */ {0x0,0xE,0x1,0x6,0x1,0xE,0x0}, /* 3 */
-    {0x0,0x9,0x9,0xF,0x1,0x1,0x0}, /* 4 */ {0x0,0xF,0x8,0xE,0x1,0xE,0x0}, /* 5 */
-    {0x0,0x6,0x8,0xE,0x9,0x6,0x0}, /* 6 */ {0x0,0xF,0x1,0x2,0x4,0x4,0x0}, /* 7 */
-    {0x0,0x6,0x9,0x6,0x9,0x6,0x0}, /* 8 */ {0x0,0x6,0x9,0x7,0x1,0x6,0x0}, /* 9 */
-    {0x0,0x6,0x9,0xF,0x9,0x9,0x0}, /* A */ {0x0,0xE,0x9,0xE,0x9,0xE,0x0}, /* B */
-    {0x0,0x7,0x8,0x8,0x8,0x7,0x0}, /* C */ {0x0,0xE,0x9,0x9,0x9,0xE,0x0}, /* D */
-    {0x0,0xF,0x8,0xE,0x8,0xF,0x0}, /* E */ {0x0,0xF,0x8,0xE,0x8,0x8,0x0}, /* F */
-    {0x0,0x7,0x8,0xB,0x9,0x7,0x0}, /* G */ {0x0,0x9,0x9,0xF,0x9,0x9,0x0}, /* H */
-    {0x0,0x7,0x2,0x2,0x2,0x7,0x0}, /* I */ {0x0,0x3,0x1,0x1,0x9,0x6,0x0}, /* J */
-    {0x0,0x9,0xA,0xC,0xA,0x9,0x0}, /* K */ {0x0,0x8,0x8,0x8,0x8,0xF,0x0}, /* L */
-    {0x0,0x9,0xF,0xF,0x9,0x9,0x0}, /* M */ {0x0,0x9,0xD,0xB,0x9,0x9,0x0}, /* N */
-    {0x0,0x6,0x9,0x9,0x9,0x6,0x0}, /* O */ {0x0,0xE,0x9,0xE,0x8,0x8,0x0}, /* P */
-    {0x0,0x6,0x9,0x9,0xA,0x5,0x0}, /* Q */ {0x0,0xE,0x9,0xE,0xA,0x9,0x0}, /* R */
-    {0x0,0x7,0x8,0x6,0x1,0xE,0x0}, /* S */ {0x0,0xF,0x4,0x4,0x4,0x4,0x0}, /* T */
-    {0x0,0x9,0x9,0x9,0x9,0x6,0x0}, /* U */ {0x0,0x9,0x9,0x9,0x6,0x6,0x0}, /* V */
-    {0x0,0x9,0x9,0xF,0xF,0x9,0x0}, /* W */ {0x0,0x9,0x6,0x6,0x6,0x9,0x0}, /* X */
-    {0x0,0x9,0x9,0x6,0x2,0x2,0x0}, /* Y */ {0x0,0xF,0x2,0x4,0x8,0xF,0x0}, /* Z */
-    {0x0,0x0,0x0,0x0,0x0,0x0,0x0}, /* 36: space */
-    {0x0,0x0,0x2,0x0,0x2,0x0,0x0}, /* 37: : */
-    {0x0,0x1,0x2,0x2,0x4,0x8,0x0}, /* 38: / */
-    {0x0,0x0,0x0,0xE,0x0,0x0,0x0}, /* 39: - */
-    {0x0,0x4,0x4,0x4,0x0,0x4,0x0}, /* 40: ! */
-    {0x0,0x0,0x0,0x0,0x0,0x4,0x0}, /* 41: . */
-    {0x0,0x0,0x9,0x6,0x9,0x0,0x0}, /* 42: x */
-    {0x0,0x7,0x8,0x8,0x8,0x7,0x2}, /* 43: Ç */
-    {0x6,0x7,0x8,0xB,0x9,0x7,0x0}, /* 44: Ğ */
-    {0x2,0x7,0x2,0x2,0x2,0x7,0x0}, /* 45: İ */
-    {0xA,0x6,0x9,0x9,0x9,0x6,0x0}, /* 46: Ö */
-    {0x0,0x7,0x8,0x6,0x1,0xE,0x2}, /* 47: Ş */
-    {0xA,0x9,0x9,0x9,0x9,0x6,0x0}, /* 48: Ü */
-    {0x0,0x0,0x4,0xE,0x4,0x0,0x0}, /* 49: + */
-    {0x0,0x0,0x0,0x0,0x0,0x0,0x0}, /* 50: unused */
-    {0x0,0x4,0x4,0x0,0x0,0x0,0x0}, /* 51: unused */
-    {0x0,0x6,0x9,0x2,0x0,0x2,0x0}, /* 52: ? */
-};
-
-static u8 utf8_next_glyph(const char** s) {
-    const u8* p = (const u8*)(*s);
-    u8 b = *p++;
-    if (b == 0) return 255;
-    if (b >= 0xC0 && *p != 0) {
-        u8 b2 = *p++;
-        *s = (const char*)p;
-        if (b == 0xC3) {
-            if (b2 == 0x87 || b2 == 0xA7) return 43;
-            if (b2 == 0x96 || b2 == 0xB6) return 46;
-            if (b2 == 0x9C || b2 == 0xBC) return 48;
-        } else if (b == 0xC4) {
-            if (b2 == 0x9E || b2 == 0x9F) return 44;
-            if (b2 == 0xB0) return 45;
-            if (b2 == 0xB1) return (u8)(10 + 'I' - 'A');
-        } else if (b == 0xC5) {
-            if (b2 == 0x9E || b2 == 0x9F) return 47;
-        }
-        return 36;
+static void draw_uint(int x, int y, uint16_t val, uint8_t c) {
+    char buf[6];
+    int n = 0;
+    if (val == 0) { buf[n++] = '0'; }
+    else {
+        char tmp[6]; int tn = 0;
+        while (val > 0 && tn < 5) { tmp[tn++] = (char)('0' + (val % 10u)); val /= 10u; }
+        while (tn > 0) buf[n++] = tmp[--tn];
     }
-    *s = (const char*)p;
-    if (b >= '0' && b <= '9') return (u8)(b - '0');
-    if (b >= 'A' && b <= 'Z') return (u8)(10 + b - 'A');
-    if (b >= 'a' && b <= 'z') return (b == 'x') ? 42 : (u8)(10 + b - 'a');
-    switch (b) {
-        case ':': return 37;
-        case '/': return 38;
+    buf[n] = '\0';
+    draw_text(x, y, buf, c, 1);
+}
+
+static void draw_heart(int x, int y, uint8_t col_main, uint8_t col_hi) {
+    for (int r = 0; r < 6; r++) {
+        uint8_t b = HEART_BMP[r];
+        for (int c = 0; c < 7; c++) {
+            if (b & (1u << (6 - c))) {
+                put_px(x + c, y + r, (r == 1 && c == 2) ? col_hi : col_main);
+            }
+        }
+    }
+}
+
+static void item_size(const Item *it, int *w, int *h) {
+    if (it->rot & 1u) { *w = it->base_h; *h = it->base_w; }
+    else              { *w = it->base_w; *h = it->base_h; }
+}
+
+static void init_layout(void) {
+    items[0]  = (Item){ 0,  "HALI",         18, 42, 62, 44, 0 };
+    items[1]  = (Item){ 1,  "L-KOLTUK",     14, 12, 58, 38, 0 };
+    items[2]  = (Item){ 2,  "ORTA SEHPA",   28, 58, 28, 16, 0 };
+    items[3]  = (Item){ 3,  "TEKLİ KOLTUK", 68, 60, 18, 18, 0 };
+    items[4]  = (Item){ 4,  "YAN SEHPA",    75, 14, 14, 14, 0 };
+    items[5]  = (Item){ 5,  "TV ÜNİTESİ",   24,112, 48, 12, 0 };
+    items[6]  = (Item){ 6,  "YEMEK MASASI",104, 40, 44, 24, 0 };
+    items[7]  = (Item){ 7,  "BANK",        108, 68, 36, 10, 0 };
+    items[8]  = (Item){ 8,  "SANDALYE 1",  106, 26, 11, 11, 0 };
+    items[9]  = (Item){ 9,  "SANDALYE 2",  121, 26, 11, 11, 0 };
+    items[10] = (Item){ 10, "SANDALYE 3",  136, 26, 11, 11, 0 };
+    items[11] = (Item){ 11, "KİTAPLIK",    108,  3, 32, 10, 0 };
+    items[12] = (Item){ 12, "LAMBADER",      2,  2, 10, 10, 0 };
+    items[13] = (Item){ 13, "BİTKİ",       144,110, 13, 13, 0 };
+
+    dog.x = 86; dog.y = 88;
+    dog.tx = 120; dog.ty = 96;
+    dog.dir = 1;
+    dog.flee_timer = 0;
+    dog.happy_timer = 0;
+    dog.pause_timer = 0;
+    held_id = -1;
+    for (int i = 0; i < MAX_HEARTS; i++) hearts[i].active = 0;
+}
+
+static int item_hit(const Item *it, int rx, int ry) {
+    int w, h;
+    item_size(it, &w, &h);
+    if (rx < it->x || rx >= it->x + w || ry < it->y || ry >= it->y + h) return 0;
+    if (it->id != 1) return 1;
+    int lx = rx - it->x, ly = ry - it->y;
+    switch (it->rot & 3u) {
+        case 0: return (ly < 16) || (lx < 18);
+        case 1: return (ly < 18) || (lx >= w - 16);
+        case 2: return (ly >= h - 16) || (lx >= w - 18);
+        default:return (ly >= h - 18) || (lx < 16);
+    }
+}
+
+static int dog_collides_items(int nx, int ny) {
+    if (nx < 2 || ny < 2 || nx + 12 > ROOM_W - 2 || ny + 10 > ROOM_H - 2) return 1;
+    for (int i = 1; i < ITEM_COUNT; i++) {
+        int w, h;
+        item_size(&items[i], &w, &h);
+        if (nx < items[i].x + w && nx + 12 > items[i].x &&
+            ny < items[i].y + h && ny + 10 > items[i].y) {
+            if (items[i].id == 1) {
+                if (item_hit(&items[i], nx + 6, ny + 5)) return 1;
+            } else {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static void spawn_heart(int sx, int sy) {
+    for (int i = 0; i < MAX_HEARTS; i++) {
+        if (!hearts[i].active) {
+            hearts[i].active = 1;
+            hearts[i].x = (int16_t)(sx + (int)(rng_next() % 9u) - 4);
+            hearts[i].y = (int16_t)sy;
+            hearts[i].life = 46;
+            return;
+        }
+    }
+}
+
+static void update_hearts(void) {
+    for (int i = 0; i < MAX_HEARTS; i++) {
+        if (!hearts[i].active) continue;
+        if (hearts[i].life == 0) { hearts[i].active = 0; continue; }
+        hearts[i].life--;
+        if ((hearts[i].life & 3u) == 0) hearts[i].y--;
+        if ((hearts[i].life & 7u) == 0) hearts[i].x += (hearts[i].life & 8u) ? 1 : -1;
+    }
+}
+
+static void update_dog(void) {
+    int dcx = dog.x + 6, dcy = dog.y + 5;
+    int dist_x = dcx - cur_x;
+    int dist_y = dcy - cur_y;
+    int dist = iabs(dist_x) + iabs(dist_y);
+
+    if (dog.happy_timer > 0) {
+        dog.happy_timer--;
+        return;
+    }
+
+    if (dist < 22 && held_id < 0) {
+        dog.flee_timer = 26;
+        dog.pause_timer = 0;
+        int fx = dcx + (dist_x >= 0 ? 36 : -36);
+        int fy = dcy + (dist_y >= 0 ? 28 : -28);
+        if (fx < 6) fx = 6;
+        if (fx > ROOM_W - 18) fx = ROOM_W - 18;
+        if (fy < 6) fy = 6;
+        if (fy > ROOM_H - 16) fy = ROOM_H - 16;
+        dog.tx = (int16_t)fx;
+        dog.ty = (int16_t)fy;
+    }
+
+    if (dog.pause_timer > 0) {
+        dog.pause_timer--;
+        return;
+    }
+
+    uint32_t speed_mask = (dog.flee_timer > 0) ? 1u : 3u;
+    if (dog.flee_timer > 0) dog.flee_timer--;
+    if ((frame_cnt & speed_mask) != 0) return;
+
+    int dx = dog.tx - dog.x;
+    int dy = dog.ty - dog.y;
+    if (iabs(dx) <= 2 && iabs(dy) <= 2) {
+        dog.tx = (int16_t)(8 + (rng_next() % (ROOM_W - 24)));
+        dog.ty = (int16_t)(8 + (rng_next() % (ROOM_H - 22)));
+        dog.pause_timer = (uint8_t)(20 + (rng_next() % 50));
+        return;
+    }
+
+    int sx = (dx > 0) ? 1 : (dx < 0 ? -1 : 0);
+    int sy = (dy > 0) ? 1 : (dy < 0 ? -1 : 0);
+    if (sx != 0) dog.dir = (int8_t)sx;
+
+    int nx = dog.x + sx;
+    int ny = dog.y + sy;
+    if (!dog_collides_items(nx, ny)) {
+        dog.x = (int16_t)nx;
+        dog.y = (int16_t)ny;
+    } else if (!dog_collides_items(nx, dog.y)) {
+        dog.x = (int16_t)nx;
+    } else if (!dog_collides_items(dog.x, ny)) {
+        dog.y = (int16_t)ny;
+    } else {
+        dog.tx = (int16_t)(8 + (rng_next() % (ROOM_W - 24)));
+        dog.ty = (int16_t)(8 + (rng_next() % (ROOM_H - 22)));
+    }
+}
+
+static void draw_room_bg(void) {
+    /* Top HUD strip */
+    fill_rect(0, 0, SCREEN_W, 11, C_HUD);
+    draw_text(4, 1, "EVİMİZ", C_WHITE, 1);
+    draw_text(48, 1, "5X4M", C_MINT, 1);
+    draw_heart(198, 2, C_RED, C_PINK);
+    draw_uint(208, 1, love_count, C_WHITE);
+
+    /* Mint-green accent north wall */
+    fill_rect(ROOM_X - 6, ROOM_Y - 5, ROOM_W + 12, 5, C_MINT);
+    fill_rect(ROOM_X - 6, ROOM_Y - 5, ROOM_W + 12, 1, C_MINT_DK);
+
+    /* West window wall (sky panes) */
+    fill_rect(ROOM_X - 6, ROOM_Y, 6, ROOM_H, C_WALL_DK);
+    fill_rect(ROOM_X - 5, ROOM_Y + 18, 4, 34, C_GLASS);
+    fill_rect(ROOM_X - 4, ROOM_Y + 20, 1, 20, C_GLASS_HI);
+    fill_rect(ROOM_X - 5, ROOM_Y + 72, 4, 34, C_GLASS);
+    fill_rect(ROOM_X - 4, ROOM_Y + 74, 1, 20, C_GLASS_HI);
+    /* Window label hint */
+    draw_text(6, ROOM_Y + 32, "CAM", C_TEXT_DIM, 1);
+
+    /* East balcony door & tiny balcony deck */
+    fill_rect(ROOM_X + ROOM_W, ROOM_Y, 6, ROOM_H, C_WALL_DK);
+    fill_rect(ROOM_X + ROOM_W + 1, ROOM_Y + 32, 4, 64, C_GLASS);
+    fill_rect(ROOM_X + ROOM_W + 2, ROOM_Y + 36, 1, 30, C_GLASS_HI);
+    fill_rect(ROOM_X + ROOM_W + 6, ROOM_Y + 22, 18, 84, C_FLOOR2);
+    draw_border(ROOM_X + ROOM_W + 6, ROOM_Y + 22, 18, 84, C_WALL_DK);
+    fill_rect(ROOM_X + ROOM_W + 14, ROOM_Y + 32, 6, 6, C_GREEN);
+    fill_rect(ROOM_X + ROOM_W + 14, ROOM_Y + 86, 6, 6, C_GREEN_LT);
+
+    /* South wall */
+    fill_rect(ROOM_X - 6, ROOM_Y + ROOM_H, ROOM_W + 12, 2, C_WALL_DK);
+
+    /* Warm oak plank floor */
+    for (int ry = 0; ry < ROOM_H; ry += 8) {
+        uint8_t fc = ((ry >> 3) & 1) ? C_FLOOR1 : C_FLOOR2;
+        fill_rect(ROOM_X, ROOM_Y + ry, ROOM_W, 8, fc);
+        for (int rx = ((ry >> 3) & 1) ? 16 : 0; rx < ROOM_W; rx += 32) {
+            fill_rect(ROOM_X + rx, ROOM_Y + ry, 1, 8, C_FLOOR2);
+        }
+    }
+}
+
+static void draw_l_sofa(int sx, int sy, int w, int h, uint8_t rot, uint8_t hi) {
+    uint8_t c_main = hi ? C_WHITE : C_SOFA;
+    uint8_t c_back = hi ? C_ORANGE : C_SOFA_DK;
+    switch (rot & 3u) {
+        case 0:
+            fill_rect(sx, sy, w, 16, c_main);
+            fill_rect(sx, sy, 18, h, c_main);
+            fill_rect(sx, sy, w, 4, c_back);
+            fill_rect(sx, sy, 4, h, c_back);
+            fill_rect(sx + 20, sy + 5, 1, 10, c_back);
+            fill_rect(sx + 38, sy + 5, 1, 10, c_back);
+            fill_rect(sx + 5, sy + 20, 12, 1, c_back);
+            break;
+        case 1:
+            fill_rect(sx, sy, w, 18, c_main);
+            fill_rect(sx + w - 16, sy, 16, h, c_main);
+            fill_rect(sx, sy, w, 4, c_back);
+            fill_rect(sx + w - 4, sy, 4, h, c_back);
+            fill_rect(sx + w - 15, sy + 22, 10, 1, c_back);
+            fill_rect(sx + w - 15, sy + 40, 10, 1, c_back);
+            break;
+        case 2:
+            fill_rect(sx, sy + h - 16, w, 16, c_main);
+            fill_rect(sx + w - 18, sy, 18, h, c_main);
+            fill_rect(sx, sy + h - 4, w, 4, c_back);
+            fill_rect(sx + w - 4, sy, 4, h, c_back);
+  '/': return 38;
         case '-': return 39;
         case '!': return 40;
         case '.': return 41;
