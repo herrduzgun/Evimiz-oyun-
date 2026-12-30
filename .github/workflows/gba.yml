@@ -1,0 +1,44 @@
+name: Build EVIMIZ GBA
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Depo dosyalarini indir
+        uses: actions/checkout@v4
+
+      - name: evimiz.gba dosyasini derle (devkitARM)
+        run: |
+          docker run --rm -v "${{ github.workspace }}:/src" -w /src devkitpro/devkitarm:latest bash -lc '
+            set -e
+            export DEVKITPRO=/opt/devkitpro
+            export DEVKITARM=/opt/devkitpro/devkitARM
+            export PATH="$DEVKITARM/bin:$DEVKITPRO/tools/bin:$PATH"
+            which arm-none-eabi-gcc
+            which arm-none-eabi-objcopy
+            which gbafix
+            arm-none-eabi-gcc -mcpu=arm7tdmi -mthumb -mthumb-interwork -O2 -Wall -Wextra -std=c99 -specs=gba.specs main.c -o evimiz.elf
+            arm-none-eabi-objcopy -O binary evimiz.elf evimiz.gba
+            gbafix evimiz.gba -tEVIMIZ -cEVIZ -m00 -r0
+            chmod 644 evimiz.gba
+            ls -lh evimiz.gba
+          '
+
+      - name: evimiz_gba.zip olustur
+        run: |
+          zip -j evimiz_gba.zip evimiz.gba
+          ls -lh evimiz_gba.zip
+
+      - name: evimiz_gba Artifact olarak yukle
+        uses: actions/upload-artifact@v4
+        with:
+          name: evimiz_gba
+          path: evimiz_gba.zip
